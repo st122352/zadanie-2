@@ -1,0 +1,5 @@
+﻿task,meter,best_params,source_cv_balanced_accuracy
+four_class,C,"{'max_depth': 8, 'min_samples_leaf': 1, 'n_estimators': 160}",0.9456018518518517
+fault_detection,C,"{'max_depth': 8, 'min_samples_leaf': 3, 'n_estimators': 80}",0.9829888027562447
+four_class,D,"{'max_depth': 8, 'min_samples_leaf': 1, 'n_estimators': 80}",0.9119008714596951
+fault_detection,D,"{'max_depth': 8, 'min_samples_leaf': 3, 'n_estimators': 160}",0.8905608755129958

@@ -1,6 +1,5 @@
-"""Compare multiple classifiers and constant baselines for meters C and D.
+"""Scikit-learn comparisons, nested tuning, ROC and cross-meter validation.
 
-Dependencies: NumPy and the local analysis.py module.
 Run: python model_comparison.py
 """
 from __future__ import annotations
@@ -9,400 +8,198 @@ import csv
 from pathlib import Path
 
 import numpy as np
+from sklearn.base import clone
+from sklearn.dummy import DummyClassifier
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (accuracy_score, balanced_accuracy_score, f1_score,
+                             precision_score, recall_score,
+                             roc_auc_score, roc_curve)
+from sklearn.model_selection import (GridSearchCV, RepeatedStratifiedKFold,
+                                     StratifiedKFold, cross_validate)
+from sklearn.naive_bayes import GaussianNB
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler, label_binarize
 
-from analysis import CLASSES, SEED, load_meter, standardize_fit
+from analysis import CLASSES, SEED, load_meter
 
 ROOT = Path(__file__).resolve().parent
-RESULTS = ROOT / "results"
-FIGURES = ROOT / "figures"
-N_SPLITS = 5
-N_REPEATS = 5
-RF_TREES = 25
-RF_DEPTH = 6
-CLASS_NAMES = {1: "Healthy", 2: "Gas", 3: "Installation", 4: "Wax"}
-MODEL_LABELS = {
-    "majority": "Majority baseline",
-    "logistic": "Logistic",
-    "knn5": "k-NN (k=5)",
-    "gaussian_nb": "Gaussian NB",
-    "random_forest": "Random forest",
-    "always_no": "Always no fault",
-    "always_yes": "Always fault",
-}
-COLORS = {
-    "majority": "#9099a2", "logistic": "#2878b5", "knn5": "#d97827",
-    "gaussian_nb": "#26936c", "random_forest": "#9163a8",
-    "always_no": "#888f98", "always_yes": "#c84c50",
-}
+RESULTS, FIGURES = ROOT / "results", ROOT / "figures"
+CLASS_NAMES = ["Исправен", "Газ в потоке", "Условия установки", "Отложения"]
+N_SPLITS, N_REPEATS = 5, 5
 
 
-def softmax(z: np.ndarray) -> np.ndarray:
-    z = z - z.max(axis=1, keepdims=True)
-    ex = np.exp(z)
-    return ex / ex.sum(axis=1, keepdims=True)
-
-
-def fit_logistic(x: np.ndarray, y: np.ndarray, classes: np.ndarray, l2: float = 0.1) -> dict:
-    z, mean, scale = standardize_fit(x)
-    n, d = z.shape
-    design = np.column_stack([np.ones(n), z])
-    target = (y[:, None] == classes[None, :]).astype(float)
-    weights = np.zeros((d + 1, len(classes)))
-    penalty = np.ones(d + 1)
-    penalty[0] = 0
-
-    def objective(w):
-        probs = softmax(design @ w)
-        loss = -np.sum(target * np.log(np.clip(probs, 1e-15, 1))) / n
-        loss += 0.5 * l2 * np.sum((w * penalty[:, None])**2)
-        grad = design.T @ (probs - target) / n + l2 * w * penalty[:, None]
-        return float(loss), grad
-
-    loss, grad = objective(weights)
-    step = 1.0
-    for _ in range(600):
-        norm = float(np.sum(grad**2))
-        if norm < 1e-11:
-            break
-        for _ in range(30):
-            candidate = weights - step * grad
-            cand_loss, cand_grad = objective(candidate)
-            if cand_loss <= loss - 1e-4 * step * norm:
-                weights, loss, grad = candidate, cand_loss, cand_grad
-                step = min(step * 1.05, 10.0)
-                break
-            step *= 0.5
-    return {"weights": weights, "mean": mean, "scale": scale, "classes": classes}
-
-
-def pred_logistic(x: np.ndarray, model: dict) -> np.ndarray:
-    z = (x - model["mean"]) / model["scale"]
-    scores = softmax(np.column_stack([np.ones(len(z)), z]) @ model["weights"])
-    return model["classes"][np.argmax(scores, axis=1)]
-
-
-def fit_knn(x: np.ndarray, y: np.ndarray) -> dict:
-    z, mean, scale = standardize_fit(x)
-    return {"x": z, "y": y.copy(), "mean": mean, "scale": scale}
-
-
-def pred_knn(x: np.ndarray, model: dict, k: int = 5) -> np.ndarray:
-    z = (x - model["mean"]) / model["scale"]
-    result = []
-    for row in z:
-        dist = np.sum((model["x"] - row)**2, axis=1)
-        nearest = np.argsort(dist, kind="stable")[:min(k, len(dist))]
-        labels, counts = np.unique(model["y"][nearest], return_counts=True)
-        winners = labels[counts == counts.max()]
-        if len(winners) == 1:
-            result.append(winners[0])
-        else:
-            result.append(next(v for v in model["y"][nearest] if v in winners))
-    return np.asarray(result)
-
-
-def fit_gaussian_nb(x: np.ndarray, y: np.ndarray, classes: np.ndarray) -> dict:
-    means, variances, priors = [], [], []
-    for cls in classes:
-        rows = x[y == cls]
-        means.append(rows.mean(axis=0))
-        variances.append(np.maximum(rows.var(axis=0), 1e-8))
-        priors.append(len(rows) / len(y))
-    return {"classes": classes, "means": np.asarray(means), "variances": np.asarray(variances),
-            "priors": np.asarray(priors)}
-
-
-def pred_gaussian_nb(x: np.ndarray, model: dict) -> np.ndarray:
-    logp = []
-    for mean, var, prior in zip(model["means"], model["variances"], model["priors"]):
-        score = np.log(prior) - 0.5 * np.sum(np.log(2 * np.pi * var), axis=0)
-        score -= 0.5 * np.sum((x - mean)**2 / var, axis=1)
-        logp.append(score)
-    return model["classes"][np.argmax(np.column_stack(logp), axis=1)]
-
-
-def gini(counts: np.ndarray) -> float:
-    total = counts.sum()
-    return 0.0 if total == 0 else float(1 - np.sum((counts / total)**2))
-
-
-def build_tree(x: np.ndarray, y: np.ndarray, classes: np.ndarray, rng: np.random.Generator,
-               depth: int = 0, max_depth: int = RF_DEPTH, min_leaf: int = 2):
-    counts = np.array([np.sum(y == cls) for cls in classes])
-    majority = classes[int(np.argmax(counts))]
-    if depth >= max_depth or len(y) < 2 * min_leaf or np.count_nonzero(counts) == 1:
-        return {"leaf": int(majority)}
-    feature_count = max(1, int(np.sqrt(x.shape[1])))
-    features = rng.choice(x.shape[1], feature_count, replace=False)
-    parent = gini(counts)
-    best = (0.0, None, None)
-    for feature in features:
-        order = np.argsort(x[:, feature], kind="stable")
-        vals = x[order, feature]
-        labels = y[order]
-        valid = np.flatnonzero((vals[:-1] < vals[1:]) & (labels[:-1] != labels[1:])) + 1
-        if len(valid) == 0:
-            continue
-        encoded = np.searchsorted(classes, labels)
-        cumulative = np.zeros((len(labels) + 1, len(classes)), dtype=int)
-        for cls_idx, cls in enumerate(classes):
-            cumulative[1:, cls_idx] = np.cumsum(encoded == cls_idx)
-        left_counts = cumulative[valid]
-        right_counts = counts[None, :] - left_counts
-        left_n = valid.astype(float)
-        right_n = len(y) - left_n
-        score = (left_n * np.array([gini(c) for c in left_counts]) +
-                 right_n * np.array([gini(c) for c in right_counts])) / len(y)
-        improvement = parent - score
-        allowed = (left_n >= min_leaf) & (right_n >= min_leaf)
-        if not np.any(allowed):
-            continue
-        candidate_idx = int(np.argmax(np.where(allowed, improvement, -np.inf)))
-        if improvement[candidate_idx] > best[0]:
-            pos = int(valid[candidate_idx])
-            threshold = float((vals[pos-1] + vals[pos]) / 2)
-            best = (float(improvement[candidate_idx]), int(feature), threshold)
-    if best[1] is None or best[0] <= 1e-10:
-        return {"leaf": int(majority)}
-    feature, threshold = best[1], best[2]
-    left = x[:, feature] <= threshold
-    if left.sum() < min_leaf or (~left).sum() < min_leaf:
-        return {"leaf": int(majority)}
-    return {"feature": feature, "threshold": threshold,
-            "left": build_tree(x[left], y[left], classes, rng, depth+1, max_depth, min_leaf),
-            "right": build_tree(x[~left], y[~left], classes, rng, depth+1, max_depth, min_leaf)}
-
-
-def tree_predict(tree, x: np.ndarray) -> np.ndarray:
-    out = np.empty(len(x), dtype=int)
-    for i, row in enumerate(x):
-        node = tree
-        while "leaf" not in node:
-            node = node["left"] if row[node["feature"]] <= node["threshold"] else node["right"]
-        out[i] = node["leaf"]
-    return out
-
-
-def fit_forest(x: np.ndarray, y: np.ndarray, classes: np.ndarray, seed: int) -> list:
-    rng = np.random.default_rng(seed)
-    trees = []
-    for _ in range(RF_TREES):
-        sample = rng.integers(0, len(y), size=len(y))
-        trees.append(build_tree(x[sample], y[sample], classes, rng))
-    return trees
-
-
-def pred_forest(x: np.ndarray, trees: list, classes: np.ndarray) -> np.ndarray:
-    votes = np.zeros((len(x), len(classes)), dtype=int)
-    for tree in trees:
-        pred = tree_predict(tree, x)
-        for j, cls in enumerate(classes):
-            votes[:, j] += pred == cls
-    return classes[np.argmax(votes, axis=1)]
-
-
-def fit_model(name: str, x: np.ndarray, y: np.ndarray, classes: np.ndarray, seed: int):
-    if name == "majority":
-        vals, counts = np.unique(y, return_counts=True)
-        return int(vals[np.argmax(counts)])
-    if name == "logistic":
-        return fit_logistic(x, y, classes)
-    if name == "knn5":
-        return fit_knn(x, y)
-    if name == "gaussian_nb":
-        return fit_gaussian_nb(x, y, classes)
-    if name == "random_forest":
-        return fit_forest(x, y, classes, seed)
-    raise ValueError(name)
-
-
-def predict_model(name: str, x: np.ndarray, model, classes: np.ndarray) -> np.ndarray:
-    if name == "majority":
-        return np.full(len(x), model, dtype=int)
-    if name == "logistic":
-        return pred_logistic(x, model)
-    if name == "knn5":
-        return pred_knn(x, model, 5)
-    if name == "gaussian_nb":
-        return pred_gaussian_nb(x, model)
-    if name == "random_forest":
-        return pred_forest(x, model, classes)
-    raise ValueError(name)
-
-
-def stratified_folds(y: np.ndarray, seed: int) -> np.ndarray:
-    rng = np.random.default_rng(seed)
-    fold = np.empty(len(y), dtype=int)
-    classes = np.unique(y)
-    for cls in classes:
-        idx = np.flatnonzero(y == cls)
-        rng.shuffle(idx)
-        for k, block in enumerate(np.array_split(idx, N_SPLITS)):
-            fold[block] = k
-    return fold
-
-
-def classification_metrics(y: np.ndarray, pred: np.ndarray, classes: np.ndarray) -> dict:
-    recalls, f1s = [], []
-    for cls in classes:
-        tp = int(np.sum((y == cls) & (pred == cls)))
-        fn = int(np.sum((y == cls) & (pred != cls)))
-        fp = int(np.sum((y != cls) & (pred == cls)))
-        recall = tp / max(tp+fn, 1)
-        precision = tp / max(tp+fp, 1)
-        recalls.append(recall)
-        f1s.append(2*precision*recall/max(precision+recall, 1e-15))
-    return {"accuracy":float(np.mean(y==pred)), "balanced_accuracy":float(np.mean(recalls)),
-            "macro_f1":float(np.mean(f1s)), **{f"recall_class_{int(cls)}":float(value) for cls,value in zip(classes,recalls)}}
-
-
-def binary_metrics(y: np.ndarray, pred: np.ndarray) -> dict:
-    tp = int(np.sum((y == 1) & (pred == 1)))
-    fn = int(np.sum((y == 1) & (pred == 0)))
-    fp = int(np.sum((y == 0) & (pred == 1)))
-    tn = int(np.sum((y == 0) & (pred == 0)))
-    recall = tp / max(tp+fn,1)
-    specificity = tn / max(tn+fp,1)
-    precision = tp / max(tp+fp,1)
-    f1 = 2*precision*recall/max(precision+recall,1e-15)
-    return {"accuracy":(tp+tn)/max(tp+tn+fp+fn,1),"balanced_accuracy":(recall+specificity)/2,
-            "precision_fault":precision,"recall_fault":recall,"specificity_healthy":specificity,
-            "f1_fault":f1,"tp":tp,"fn":fn,"fp":fp,"tn":tn}
-
-
-def aggregate(rows: list[dict], task: str, meter: str) -> list[dict]:
-    group = {}
-    for row in rows:
-        group.setdefault(row["model"], []).append(row)
-    metrics = (["accuracy","balanced_accuracy","macro_f1","recall_class_1","recall_class_2","recall_class_3","recall_class_4"] if task=="multiclass" else
-               ["accuracy","balanced_accuracy","precision_fault","recall_fault","specificity_healthy","f1_fault"])
-    output=[]
-    for model, values in group.items():
-        row={"task":task,"meter":meter,"model":model,"model_label":MODEL_LABELS[model],
-             "folds":len(values)}
-        for metric in metrics:
-            vals=np.array([v[metric] for v in values],dtype=float)
-            row[metric]=float(vals.mean())
-            row[metric+"_sd"]=float(vals.std(ddof=1))
-        output.append(row)
-    return output
+def model_set(seed: int) -> dict:
+    return {
+        "majority": DummyClassifier(strategy="most_frequent"),
+        "logistic": make_pipeline(StandardScaler(), LogisticRegression(max_iter=3000, random_state=seed)),
+        "knn": make_pipeline(StandardScaler(), KNeighborsClassifier(n_neighbors=5)),
+        "naive_bayes": make_pipeline(StandardScaler(), GaussianNB()),
+        "random_forest": RandomForestClassifier(n_estimators=100, max_depth=6,
+            min_samples_leaf=1, class_weight="balanced_subsample", random_state=seed, n_jobs=-1),
+    }
 
 
 def write_csv(path: Path, rows: list[dict]) -> None:
     if not rows:
         return
-    fields=list(dict.fromkeys(k for row in rows for k in row))
-    with path.open("w",newline="",encoding="utf-8") as stream:
-        writer=csv.DictWriter(stream,fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(rows)
+    keys = list(dict.fromkeys(k for row in rows for k in row))
+    with path.open("w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=keys); w.writeheader(); w.writerows(rows)
 
 
-def svg_bars(summary: list[dict], task: str, metric: str, filename: Path, title: str) -> None:
-    rows=[r for r in summary if r["task"]==task]
-    meters=["C","D"]
-    models=list(dict.fromkeys(r["model"] for r in rows))
-    width,height=940,500
-    left,top,plotw,ploth=100,75,790,330
-    vmax=max(1.0,max(r[metric] for r in rows)*1.12)
-    slot=plotw/(len(models)*len(meters))
-    out=[f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
-         '<rect width="100%" height="100%" fill="white"/>',
-         f'<text x="{width/2}" y="30" text-anchor="middle" font-family="Arial" font-size="18">{title}</text>']
-    for j in range(5):
-        value=vmax*j/4
-        y=top+ploth-value/vmax*ploth
-        out += [f'<line x1="{left}" y1="{y:.1f}" x2="{left+plotw}" y2="{y:.1f}" stroke="#e6e6e6"/>',
-                f'<text x="{left-8}" y="{y+4:.1f}" text-anchor="end" font-family="Arial" font-size="11">{value:.2f}</text>']
-    barw=slot*.65
-    for i,model in enumerate(models):
-        for j,meter in enumerate(meters):
-            row=next((r for r in rows if r["model"]==model and r["meter"]==meter),None)
-            if row is None: continue
-            x=left+(i*2+j)*slot+(slot-barw)/2
-            y=top+ploth-row[metric]/vmax*ploth
-            out.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{barw:.1f}" height="{top+ploth-y:.1f}" fill="{COLORS[model]}"/>')
-            out.append(f'<text x="{x+barw/2:.1f}" y="{top+ploth+18}" text-anchor="middle" font-family="Arial" font-size="10">{meter}</text>')
-        label_x=left+(i*2+1)*slot
-        out.append(f'<text x="{label_x:.1f}" y="{top+ploth+40}" text-anchor="middle" font-family="Arial" font-size="10">{MODEL_LABELS[model]}</text>')
-    out += [f'<line x1="{left}" y1="{top+ploth}" x2="{left+plotw}" y2="{top+ploth}" stroke="#333"/>',
-            f'<text x="22" y="{top+ploth/2}" transform="rotate(-90 22 {top+ploth/2})" text-anchor="middle" font-family="Arial" font-size="12">{metric.replace("_"," ")}</text>']
-    out.append('</svg>')
-    filename.write_text("\n".join(out),encoding="utf-8")
+def metric_row(y_true, y_pred, labels) -> dict:
+    return {"accuracy": accuracy_score(y_true, y_pred),
+            "balanced_accuracy": balanced_accuracy_score(y_true, y_pred),
+            "macro_f1": f1_score(y_true, y_pred, labels=labels, average="macro", zero_division=0)}
+
+
+def binary_row(y_true, y_pred) -> dict:
+    return {"accuracy":accuracy_score(y_true,y_pred),
+            "balanced_accuracy":balanced_accuracy_score(y_true,y_pred),
+            "precision_fault":precision_score(y_true,y_pred,zero_division=0),
+            "recall_fault":recall_score(y_true,y_pred,zero_division=0),
+            "f1_fault":f1_score(y_true,y_pred,zero_division=0)}
+
+
+def search_rf(x, y, seed: int):
+    estimator = RandomForestClassifier(class_weight="balanced_subsample", random_state=seed, n_jobs=-1)
+    grid = {"n_estimators": [80, 160], "max_depth": [4, 8, None],
+            "min_samples_leaf": [1, 3]}
+    search = GridSearchCV(estimator, grid, scoring="balanced_accuracy",
+        cv=StratifiedKFold(3, shuffle=True, random_state=seed), n_jobs=-1,
+        refit=True, return_train_score=True)
+    search.fit(x, y)
+    rows = []
+    for p, mean, sd, train in zip(search.cv_results_["params"], search.cv_results_["mean_test_score"],
+                                  search.cv_results_["std_test_score"], search.cv_results_["mean_train_score"]):
+        rows.append({**p, "cv_balanced_accuracy": mean, "cv_sd": sd, "train_balanced_accuracy": train,
+                     "selected": p == search.best_params_})
+    return search, rows
+
+
+def nested_binary_oof(x, y, seed: int):
+    out = np.zeros(len(y), dtype=float)
+    outer = StratifiedKFold(5, shuffle=True, random_state=seed)
+    param = {"n_estimators": [80, 160], "max_depth": [4, 8, None], "min_samples_leaf": [1, 3]}
+    for fold, (train, test) in enumerate(outer.split(x, y)):
+        inner = GridSearchCV(RandomForestClassifier(class_weight="balanced_subsample",
+            random_state=seed+fold, n_jobs=-1), param, scoring="balanced_accuracy",
+            cv=StratifiedKFold(3, shuffle=True, random_state=seed+fold), n_jobs=-1)
+        inner.fit(x[train], y[train])
+        out[test] = inner.best_estimator_.predict_proba(x[test])[:, list(inner.best_estimator_.classes_).index(1)]
+    return out
+
+
+def roc_svg(curves: list[tuple[str, np.ndarray, np.ndarray, float]], filename: Path, title: str) -> None:
+    w, h, left, top, size = 760, 600, 110, 75, 430
+    bits = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">',
+        '<rect width="100%" height="100%" fill="white"/>',
+        f'<text x="{w/2}" y="34" text-anchor="middle" font-family="Arial" font-size="18">{title}</text>']
+    for v in np.linspace(0, 1, 6):
+        x, y = left + v*size, top + (1-v)*size
+        bits.extend([f'<line x1="{left}" y1="{y:.1f}" x2="{left+size}" y2="{y:.1f}" stroke="#ddd"/>',
+                     f'<line x1="{x:.1f}" y1="{top}" x2="{x:.1f}" y2="{top+size}" stroke="#eee"/>'])
+    bits.append(f'<line x1="{left}" y1="{top+size}" x2="{left+size}" y2="{top}" stroke="#999" stroke-dasharray="6,5"/>')
+    palette = ["#2676b8", "#e17c24", "#278764", "#aa4b6b"]
+    for i, (name, fpr, tpr, auc) in enumerate(curves):
+        pts = " ".join(f"{left+x*size:.1f},{top+(1-y)*size:.1f}" for x, y in zip(fpr, tpr))
+        bits.append(f'<polyline points="{pts}" fill="none" stroke="{palette[i%len(palette)]}" stroke-width="3"/>')
+        ly = top + 25 + i*25
+        bits.append(f'<text x="{left+size+24}" y="{ly}" font-family="Arial" font-size="13" fill="{palette[i%len(palette)]}">{name}: AUC={auc:.3f}</text>')
+    bits.extend([f'<line x1="{left}" y1="{top+size}" x2="{left+size}" y2="{top+size}" stroke="#333"/>',
+                 f'<line x1="{left}" y1="{top}" x2="{left}" y2="{top+size}" stroke="#333"/>',
+                 f'<text x="{left+size/2}" y="{top+size+40}" text-anchor="middle" font-family="Arial" font-size="14">Доля ложноположительных результатов</text>',
+                 f'<text x="25" y="{top+size/2}" transform="rotate(-90 25 {top+size/2})" text-anchor="middle" font-family="Arial" font-size="14">Доля верно выявленных отказов</text>', '</svg>'])
+    filename.write_text("\n".join(bits), encoding="utf-8")
 
 
 def main() -> None:
-    RESULTS.mkdir(exist_ok=True)
-    FIGURES.mkdir(exist_ok=True)
-    data={name:load_meter(name) for name in ("C","D")}
-    multiclass_models=["majority","logistic","knn5","gaussian_nb","random_forest"]
-    binary_models=["always_no","always_yes","logistic","knn5","gaussian_nb","random_forest"]
-    fold_rows=[]; summaries=[]; transfer_rows=[]
-    for meter,(x,y) in data.items():
-        cv_rows={"multiclass":[],"binary":[]}
-        for repeat in range(N_REPEATS):
-            fold=stratified_folds(y,SEED+1000*(0 if meter=="C" else 1)+repeat)
-            for k in range(N_SPLITS):
-                test=np.flatnonzero(fold==k); train=np.flatnonzero(fold!=k)
-                for model_name in multiclass_models:
-                    model=fit_model(model_name,x[train],y[train],CLASSES,SEED+repeat*20+k)
-                    pred=predict_model(model_name,x[test],model,CLASSES)
-                    row={"task":"multiclass","meter":meter,"repeat":repeat+1,"fold":k+1,
-                         "model":model_name,**classification_metrics(y[test],pred,CLASSES)}
-                    cv_rows["multiclass"].append(row);fold_rows.append(row)
+    RESULTS.mkdir(exist_ok=True); FIGURES.mkdir(exist_ok=True)
+    meters = {m: load_meter(m) for m in ("C", "D")}
+    fold_rows, summary, transfer, grid_summary = [], [], [], []
+    for meter, (x, y4) in meters.items():
+        for task, y, labels in [("four_class", y4, np.asarray(CLASSES)), ("fault_detection", (y4 != 1).astype(int), np.array([0, 1]))]:
+            cv = RepeatedStratifiedKFold(n_splits=N_SPLITS, n_repeats=N_REPEATS, random_state=SEED)
+            for name, estimator in model_set(SEED).items():
+                scoring={"accuracy": "accuracy", "balanced_accuracy": "balanced_accuracy", "macro_f1": "f1_macro"}
+                if task == "fault_detection": scoring["f1_fault"]="f1"
+                scores = cross_validate(estimator, x, y, cv=cv, scoring=scoring,
+                    return_train_score=True, n_jobs=1)
+                for j in range(len(scores["test_accuracy"])):
+                    row={"task":task,"meter":meter,"model":name,"repeat_fold":j+1,
+                         "train_balanced_accuracy":scores["train_balanced_accuracy"][j],
+                         "accuracy":scores["test_accuracy"][j],
+                         "balanced_accuracy":scores["test_balanced_accuracy"][j],
+                         "macro_f1":scores["test_macro_f1"][j]}
+                    if task=="fault_detection": row["f1_fault"]=scores["test_f1_fault"][j]
+                    fold_rows.append(row)
+                smry={"task":task,"meter":meter,"model":name,
+                    **{metric:float(np.mean(scores[f"test_{metric}"])) for metric in ("accuracy","balanced_accuracy","macro_f1")},
+                    "balanced_accuracy_sd":float(np.std(scores["test_balanced_accuracy"],ddof=1)),
+                    "train_balanced_accuracy":float(np.mean(scores["train_balanced_accuracy"]))}
+                if task=="fault_detection": smry["f1_fault"]=float(np.mean(scores["test_f1_fault"]))
+                summary.append(smry)
+        # Always-no and always-yes baselines are explicit for binary fault detection.
+        yb=(y4!=1).astype(int)
+        for name, pred in (("always_no_fault", np.zeros(len(yb),int)),("always_fault",np.ones(len(yb),int))):
+            summary.append({"task":"fault_detection","meter":meter,"model":name,**metric_row(yb,pred,[0,1]),
+                            "balanced_accuracy_sd":0.0,"train_balanced_accuracy":np.nan})
 
-                yb=(y!=1).astype(int)
-                for model_name in binary_models:
-                    if model_name=="always_no":
-                        pred=np.zeros(len(test),dtype=int)
-                    elif model_name=="always_yes":
-                        pred=np.ones(len(test),dtype=int)
-                    else:
-                        model=fit_model(model_name,x[train],yb[train],np.array([0,1]),SEED+repeat*20+k+50)
-                        pred=predict_model(model_name,x[test],model,np.array([0,1]))
-                    row={"task":"binary_fault","meter":meter,"repeat":repeat+1,"fold":k+1,
-                         "model":model_name,**binary_metrics(yb[test],pred)}
-                    cv_rows["binary"].append(row);fold_rows.append(row)
-        summaries.extend(aggregate(cv_rows["multiclass"],"multiclass",meter))
-        summaries.extend(aggregate(cv_rows["binary"],"binary_fault",meter))
+        # Tune the forest only within the source meter; no target-meter outcomes enter selection.
+        for task, y in [("four_class", y4), ("fault_detection", (y4!=1).astype(int))]:
+            search, rows=search_rf(x,y,SEED+(0 if meter=="C" else 100)+(0 if task=="four_class" else 1))
+            write_csv(RESULTS/f"grid_{meter}_{task}.csv",rows)
+            grid_summary.append({"task":task,"meter":meter,"best_params":str(search.best_params_),
+                                 "source_cv_balanced_accuracy":search.best_score_})
 
-    # Cross-meter transfer for all learned classifiers and their constant baselines.
+    # Nested out-of-fold ROC for binary diagnosis avoids using each record to fit its own score.
+    cv_curves=[]; transfer_curves=[]; roc_rows=[]
+    for meter,(x,y4) in meters.items():
+        yb=(y4!=1).astype(int)
+        scores=nested_binary_oof(x,yb,SEED+(0 if meter=="C" else 100))
+        fpr,tpr,_=roc_curve(yb,scores); auc=roc_auc_score(yb,scores)
+        cv_curves.append((f"{meter}, nested CV",fpr,tpr,auc))
+        roc_rows.extend({"evaluation":f"CV_{meter}","fpr":a,"tpr":b,"auc":auc} for a,b in zip(fpr,tpr))
     for source,target in (("C","D"),("D","C")):
-        xs,ys=data[source];xt,yt=data[target]
-        for name in multiclass_models:
-            model=fit_model(name,xs,ys,CLASSES,SEED+300)
-            pred=predict_model(name,xt,model,CLASSES)
-            transfer_rows.append({"task":"multiclass","transfer":source+"->"+target,"model":name,
-                                  **classification_metrics(yt,pred,CLASSES)})
-        ybs=(ys!=1).astype(int); ybt=(yt!=1).astype(int)
-        for name in binary_models:
-            if name=="always_no": pred=np.zeros(len(ybt),dtype=int)
-            elif name=="always_yes": pred=np.ones(len(ybt),dtype=int)
-            else:
-                model=fit_model(name,xs,ybs,np.array([0,1]),SEED+400)
-                pred=predict_model(name,xt,model,np.array([0,1]))
-            transfer_rows.append({"task":"binary_fault","transfer":source+"->"+target,"model":name,
-                                  **binary_metrics(ybt,pred)})
+        xs,ys4=meters[source]; xt,yt4=meters[target]
+        ys=(ys4!=1).astype(int); yt=(yt4!=1).astype(int)
+        # Compare every classifier on the other device before interpreting the tuned forest.
+        for task, source_y, target_y, labels in (
+            ("four_class",ys4,yt4,np.asarray(CLASSES)),
+            ("fault_detection",ys,yt,np.array([0,1]))):
+            for name, estimator in model_set(SEED+500).items():
+                estimator.fit(xs,source_y)
+                pred=estimator.predict(xt)
+                detail=binary_row(target_y,pred) if task=="fault_detection" else metric_row(target_y,pred,labels)
+                transfer.append({"task":task,"source_meter":source,"target_meter":target,
+                                 "model":name,"chance_balanced_accuracy":1/len(labels),**detail})
+            if task=="fault_detection":
+                for name,pred in (("always_no_fault",np.zeros(len(target_y),int)),
+                                  ("always_fault",np.ones(len(target_y),int))):
+                    transfer.append({"task":task,"source_meter":source,"target_meter":target,
+                                     "model":name,"chance_balanced_accuracy":0.5,
+                                     **binary_row(target_y,pred)})
+        search,_=search_rf(xs,ys,SEED+300+(0 if source=="C" else 1))
+        score=search.best_estimator_.predict_proba(xt)[:,list(search.best_estimator_.classes_).index(1)]
+        fpr,tpr,_=roc_curve(yt,score); auc=roc_auc_score(yt,score)
+        transfer_curves.append((f"{source} to {target}, transfer",fpr,tpr,auc))
+        roc_rows.extend({"evaluation":f"{source}_to_{target}","fpr":a,"tpr":b,"auc":auc} for a,b in zip(fpr,tpr))
+        pred=search.best_estimator_.predict(xt)
+        transfer.append({"task":"fault_detection","source_meter":source,"target_meter":target,
+                         "model":"tuned_random_forest","chance_balanced_accuracy":0.5,
+                         **binary_row(yt,pred),"roc_auc":auc,"best_params":str(search.best_params_)})
     write_csv(RESULTS/"model_comparison_folds.csv",fold_rows)
-    write_csv(RESULTS/"model_comparison_summary.csv",summaries)
-    write_csv(RESULTS/"model_transfer.csv",transfer_rows)
-    svg_bars(summaries,"multiclass","balanced_accuracy",FIGURES/"multiclass_model_comparison.svg",
-             "Four-class repeated stratified CV: balanced accuracy")
-    svg_bars(summaries,"binary_fault","balanced_accuracy",FIGURES/"binary_model_comparison.svg",
-             "Binary fault detection: balanced accuracy")
-    print("CV summary (mean balanced accuracy, mean macro-F1 for multiclass / fault-F1 for binary):")
-    for task in ("multiclass","binary_fault"):
-        for meter in ("C","D"):
-            rows=[r for r in summaries if r["task"]==task and r["meter"]==meter]
-            print(task,meter)
-            for r in rows:
-                f1=r.get("macro_f1",r.get("f1_fault"))
-                print(f"  {r['model']}: bacc={r['balanced_accuracy']:.3f}±{r['balanced_accuracy_sd']:.3f}; F1={f1:.3f}")
-    print("Cross-meter transfer:")
-    for row in transfer_rows:
-        f1=row.get("macro_f1",row.get("f1_fault"))
-        print(f"  {row['task']} {row['transfer']} {row['model']}: bacc={row['balanced_accuracy']:.3f}; F1={f1:.3f}")
+    write_csv(RESULTS/"model_comparison_summary.csv",summary)
+    write_csv(RESULTS/"model_transfer.csv",transfer)
+    write_csv(RESULTS/"grid_search_summary.csv",grid_summary)
+    write_csv(RESULTS/"binary_roc_points.csv",roc_rows)
+    roc_svg(cv_curves+transfer_curves,FIGURES/"binary_roc_curves.svg","ROC: выявление неисправности")
+    print("CV averages:")
+    for row in summary: print(row)
+    print("ROC AUC:",[(name,round(auc,3)) for name,_,_,auc in cv_curves+transfer_curves])
 
 
-if __name__=="__main__":
+if __name__ == "__main__":
     main()
